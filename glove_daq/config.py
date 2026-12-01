@@ -16,25 +16,25 @@ NUM_SENSORS: Final[int] = 5
 #: Etichette dei canali così come trasmesse dallo sketch Arduino.
 SENSOR_LABELS: Final[tuple[str, ...]] = ("S1", "S2", "S3", "S4", "S5")
 
-#: Mappatura canale -> dito (S1 = pollice ... S5 = mignolo).
-FINGER_NAMES: Final[tuple[str, ...]] = (
-    "Pollice",
-    "Indice",
-    "Medio",
-    "Anulare",
-    "Mignolo",
-)
-
 #: Pin analogici Arduino corrispondenti (solo informativo).
 ARDUINO_PINS: Final[tuple[str, ...]] = ("A1", "A2", "A3", "A4", "A6")
 
+#: Mappatura canale -> dito (S1/A1 = mignolo ... S5/A6 = pollice).
+FINGER_NAMES: Final[tuple[str, ...]] = (
+    "Mignolo",
+    "Anulare",
+    "Medio",
+    "Indice",
+    "Pollice",
+)
+
 #: Colori delle curve nel grafico (uno per dito).
 FINGER_PLOT_COLORS: Final[tuple[str, ...]] = (
-    "#e6194b",  # Pollice  - rosso
-    "#f58231",  # Indice   - arancio
-    "#ffe119",  # Medio    - giallo
-    "#3cb44b",  # Anulare  - verde
-    "#4363d8",  # Mignolo  - blu
+    "#3cb44b",  # Mignolo (A1) - verde
+    "#ffe119",  # Anulare (A2) - giallo
+    "#a855f7",  # Medio   (A3) - viola
+    "#ffffff",  # Indice  (A4) - bianco
+    "#f58231",  # Pollice (A6) - arancio
 )
 
 # --------------------------------------------------------------------------- #
@@ -68,6 +68,13 @@ DATA_WATCHDOG_S: Final[float] = 2.0
 # --------------------------------------------------------------------------- #
 #: ``True`` = mostra la mano virtuale a destra; ``False`` = solo grafici.
 ENABLE_HAND_VIEW: Final[bool] = True
+
+# --------------------------------------------------------------------------- #
+# Elaborazione segnale (media mobile)
+# --------------------------------------------------------------------------- #
+DEFAULT_MOVING_AVG_WINDOW: Final[int] = 5
+MIN_MOVING_AVG_WINDOW: Final[int] = 1   # 1 = nessun filtraggio (grezzo)
+MAX_MOVING_AVG_WINDOW: Final[int] = 50
 
 # --------------------------------------------------------------------------- #
 # Rilevamento variazione

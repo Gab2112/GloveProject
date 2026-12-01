@@ -3,7 +3,7 @@
 Flusso dati::
 
     SerialWorker (QThread) --sample_received--> MainWindow._on_sample
-        -> SignalProcessor.process  (pass-through)
+        -> SignalProcessor.process  (media mobile)
         -> TimeSeriesBuffer.append
     QTimer (~30 FPS) -> RealTimePlotWidget.update_data
                      -> ChangeDetector.evaluate -> BaseHandVisualizer.update_fingers
@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSlider,
+    QSpinBox,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -36,28 +37,36 @@ from PyQt6.QtWidgets import (
 from serial.tools import list_ports
 
 from config import (
+    ARDUINO_PINS,
     AVAILABLE_BAUDRATES,
     BUFFER_CAPACITY,
     DATA_WATCHDOG_S,
     DEFAULT_BAUDRATE,
     DEFAULT_FULL_SCALE_V,
+    DEFAULT_MOVING_AVG_WINDOW,
     DEFAULT_THRESHOLD_V,
     ENABLE_HAND_VIEW,
     FINGER_NAMES,
+    FINGER_PLOT_COLORS,
     GUI_REFRESH_MS,
+    MAX_MOVING_AVG_WINDOW,
     MAX_THRESHOLD_V,
+    MIN_MOVING_AVG_WINDOW,
     MIN_THRESHOLD_V,
     NUM_SENSORS,
     PLOT_WINDOW_S,
+    SENSOR_LABELS,
+    VOLTAGE_MAX,
 )
 from data_buffer import TimeSeriesBuffer
 from hand_visualizer import BaseHandVisualizer, ColorMode, HandVisualizer2D
 from plot_widget import RealTimePlotWidget
 from serial_worker import SerialWorker
-from signal_processor import ChangeDetector, SignalProcessor
+from signal_processor import ChangeDetector, MovingAverageFilter, SignalProcessor
 
 _ARDUINO_USB_VID = 0x2341
 _SLIDER_SCALE = 100  # slider intero: 1 tick = 0.01 V
+_UNSET_BASELINE = -0.01  # sentinella nello spinbox per mostrare "--" (non impostata)
 
 
 class ConnectionState(Enum):
@@ -80,7 +89,17 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Guanto Sensorizzato - Monitor Real-Time")
 
         # Componenti di dominio (iniettabili per estensioni future).
-        self._processor = processor or SignalProcessor()
+        if processor is None:
+            self._moving_avg: MovingAverageFilter | None = MovingAverageFilter(
+                DEFAULT_MOVING_AVG_WINDOW, NUM_SENSORS
+            )
+            self._processor = SignalProcessor([self._moving_avg])
+        else:
+            self._processor = processor
+            self._moving_avg = next(
+                (f for f in processor.filters if isinstance(f, MovingAverageFilter)),
+                None,
+            )
         self._detector = ChangeDetector(
             NUM_SENSORS, DEFAULT_THRESHOLD_V, DEFAULT_FULL_SCALE_V
         )
@@ -98,6 +117,7 @@ class MainWindow(QMainWindow):
         self._rate_count = 0
         self._rate_t0 = time.perf_counter()
         self._measured_rate = 0.0
+        self._auto_baseline_pending = True
 
         self._build_ui()
         self._connect_ui_signals()
@@ -170,23 +190,51 @@ class MainWindow(QMainWindow):
         self._plot = RealTimePlotWidget(panel)
         layout.addWidget(self._plot, stretch=1)
 
-        options = QHBoxLayout()
+        controls = QVBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(4)
+
+        row1 = QHBoxLayout()
         self._autoscale_chk = QCheckBox("Auto-scala Y")
         self._autoscale_chk.setChecked(True)
+        self._show_baselines_chk = QCheckBox("Mostra baseline")
+        self._show_baselines_chk.setChecked(False)
+        self._clear_plot_btn = QPushButton("Pulisci grafico")
+        row1.addWidget(self._autoscale_chk)
+        row1.addSpacing(12)
+        row1.addWidget(self._show_baselines_chk)
+        row1.addStretch(1)
+        row1.addWidget(self._clear_plot_btn)
+
+        row2 = QHBoxLayout()
         self._window_spin = QDoubleSpinBox()
         self._window_spin.setRange(2.0, 60.0)
         self._window_spin.setSingleStep(1.0)
         self._window_spin.setDecimals(0)
         self._window_spin.setSuffix(" s")
         self._window_spin.setValue(PLOT_WINDOW_S)
-        self._clear_plot_btn = QPushButton("Pulisci grafico")
-        options.addWidget(self._autoscale_chk)
-        options.addSpacing(12)
-        options.addWidget(QLabel("Finestra:"))
-        options.addWidget(self._window_spin)
-        options.addStretch(1)
-        options.addWidget(self._clear_plot_btn)
-        layout.addLayout(options)
+        self._moving_avg_spin = QSpinBox()
+        self._moving_avg_spin.setRange(MIN_MOVING_AVG_WINDOW, MAX_MOVING_AVG_WINDOW)
+        self._moving_avg_spin.setSingleStep(1)
+        self._moving_avg_spin.setSuffix(" camp.")
+        self._moving_avg_spin.setToolTip(
+            "Finestra della media mobile per ogni canale (1 = segnale grezzo)"
+        )
+        if self._moving_avg is not None:
+            self._moving_avg_spin.setValue(self._moving_avg.window_size)
+        else:
+            self._moving_avg_spin.setValue(MIN_MOVING_AVG_WINDOW)
+            self._moving_avg_spin.setEnabled(False)
+        row2.addWidget(QLabel("Finestra:"))
+        row2.addWidget(self._window_spin)
+        row2.addSpacing(12)
+        row2.addWidget(QLabel("Media mobile:"))
+        row2.addWidget(self._moving_avg_spin)
+        row2.addStretch(1)
+
+        controls.addLayout(row1)
+        controls.addLayout(row2)
+        layout.addLayout(controls)
         return panel
 
     def _build_hand_panel(self) -> QWidget:
@@ -198,11 +246,63 @@ class MainWindow(QMainWindow):
         group = QGroupBox("Rilevamento movimento")
         grid = QGridLayout(group)
 
-        self._baseline_btn = QPushButton("Imposta Riposo (Baseline)")
+        self._baseline_btn = QPushButton("Imposta Tutte (Riposo)")
         self._baseline_btn.setStyleSheet("font-weight: bold;")
-        self._clear_baseline_btn = QPushButton("Rimuovi baseline")
+        self._clear_baseline_btn = QPushButton("Rimuovi Tutte")
         grid.addWidget(self._baseline_btn, 0, 0, 1, 2)
         grid.addWidget(self._clear_baseline_btn, 0, 2)
+
+        baseline_box = QGroupBox("Baseline per sensore")
+        b_grid = QGridLayout(baseline_box)
+        b_grid.setContentsMargins(8, 6, 8, 6)
+        b_grid.setVerticalSpacing(4)
+        self._baseline_spins: list[QDoubleSpinBox] = []
+        self._sensor_set_btns: list[QPushButton] = []
+        self._sensor_clear_btns: list[QPushButton] = []
+
+        for i in range(NUM_SENSORS):
+            dot = QLabel("●")
+            dot.setStyleSheet(
+                f"color: {FINGER_PLOT_COLORS[i]}; font-size: 14px;"
+            )
+            dot.setFixedWidth(16)
+            name_lbl = QLabel(
+                f"{SENSOR_LABELS[i]} ({ARDUINO_PINS[i]}) - {FINGER_NAMES[i]}"
+            )
+
+            spin = QDoubleSpinBox()
+            spin.setRange(_UNSET_BASELINE, VOLTAGE_MAX)
+            spin.setSingleStep(0.01)
+            spin.setDecimals(2)
+            spin.setSuffix(" V")
+            spin.setSpecialValueText("--")
+            spin.setValue(_UNSET_BASELINE)
+            spin.setMinimumWidth(85)
+            spin.setToolTip(
+                f"Baseline per {SENSOR_LABELS[i]} ({FINGER_NAMES[i]}). "
+                "Imposta '--' per disattivare."
+            )
+
+            set_btn = QPushButton("Imposta")
+            set_btn.setToolTip(
+                f"Usa il valore attuale di {FINGER_NAMES[i]} come baseline"
+            )
+            clear_btn = QPushButton("✕")
+            clear_btn.setFixedWidth(28)
+            clear_btn.setToolTip(f"Rimuovi baseline per {FINGER_NAMES[i]}")
+
+            b_grid.addWidget(dot, i, 0)
+            b_grid.addWidget(name_lbl, i, 1)
+            b_grid.addWidget(spin, i, 2)
+            b_grid.addWidget(set_btn, i, 3)
+            b_grid.addWidget(clear_btn, i, 4)
+
+            self._baseline_spins.append(spin)
+            self._sensor_set_btns.append(set_btn)
+            self._sensor_clear_btns.append(clear_btn)
+
+        b_grid.setColumnStretch(1, 1)
+        grid.addWidget(baseline_box, 1, 0, 1, 3)
 
         self._threshold_slider = QSlider(Qt.Orientation.Horizontal)
         self._threshold_slider.setRange(
@@ -216,15 +316,15 @@ class MainWindow(QMainWindow):
         self._threshold_spin.setDecimals(2)
         self._threshold_spin.setSuffix(" V")
         self._threshold_spin.setValue(DEFAULT_THRESHOLD_V)
-        grid.addWidget(QLabel("Soglia Δ:"), 1, 0)
-        grid.addWidget(self._threshold_slider, 1, 1)
-        grid.addWidget(self._threshold_spin, 1, 2)
+        grid.addWidget(QLabel("Soglia Δ:"), 2, 0)
+        grid.addWidget(self._threshold_slider, 2, 1)
+        grid.addWidget(self._threshold_spin, 2, 2)
 
         self._mode_combo = QComboBox()
         self._mode_combo.addItem("Soglia (on/off)", ColorMode.THRESHOLD)
         self._mode_combo.addItem("Proporzionale a |Δ|", ColorMode.PROPORTIONAL)
-        grid.addWidget(QLabel("Colore:"), 2, 0)
-        grid.addWidget(self._mode_combo, 2, 1, 1, 2)
+        grid.addWidget(QLabel("Colore:"), 3, 0)
+        grid.addWidget(self._mode_combo, 3, 1, 1, 2)
 
         self._full_scale_spin = QDoubleSpinBox()
         self._full_scale_spin.setRange(0.02, 5.0)
@@ -233,14 +333,8 @@ class MainWindow(QMainWindow):
         self._full_scale_spin.setSuffix(" V")
         self._full_scale_spin.setValue(DEFAULT_FULL_SCALE_V)
         self._full_scale_spin.setEnabled(False)
-        grid.addWidget(QLabel("Fondo scala |Δ|:"), 3, 0)
-        grid.addWidget(self._full_scale_spin, 3, 1, 1, 2)
-
-        self._baseline_label = QLabel()
-        self._baseline_label.setStyleSheet("font-family: Consolas, monospace;")
-        self._baseline_label.setWordWrap(True)
-        grid.addWidget(self._baseline_label, 4, 0, 1, 3)
-        self._update_baseline_label()
+        grid.addWidget(QLabel("Fondo scala |Δ|:"), 4, 0)
+        grid.addWidget(self._full_scale_spin, 4, 1, 1, 2)
 
         layout.addWidget(group)
         return panel
@@ -250,10 +344,24 @@ class MainWindow(QMainWindow):
         self._connect_btn.clicked.connect(self.connect_serial)
         self._disconnect_btn.clicked.connect(self.disconnect_serial)
         self._autoscale_chk.toggled.connect(self._plot.set_auto_range_y)
+        self._show_baselines_chk.toggled.connect(self._plot.set_show_baselines)
         self._window_spin.valueChanged.connect(self._plot.set_window)
+        self._moving_avg_spin.valueChanged.connect(self._on_moving_avg_changed)
         self._clear_plot_btn.clicked.connect(self._on_clear_plot)
         self._baseline_btn.clicked.connect(self._on_set_baseline)
         self._clear_baseline_btn.clicked.connect(self._on_clear_baseline)
+        for ch, spin in enumerate(self._baseline_spins):
+            spin.valueChanged.connect(
+                lambda val, idx=ch: self._on_baseline_spin_changed(idx, val)
+            )
+        for ch, btn in enumerate(self._sensor_set_btns):
+            btn.clicked.connect(
+                lambda _checked=False, idx=ch: self._on_set_channel_baseline(idx)
+            )
+        for ch, btn in enumerate(self._sensor_clear_btns):
+            btn.clicked.connect(
+                lambda _checked=False, idx=ch: self._on_clear_channel_baseline(idx)
+            )
         self._threshold_slider.valueChanged.connect(self._on_slider_changed)
         self._threshold_spin.valueChanged.connect(self._on_threshold_spin_changed)
         self._mode_combo.currentIndexChanged.connect(self._on_mode_changed)
@@ -322,8 +430,8 @@ class MainWindow(QMainWindow):
         self._buffer.clear()
         self._plot.clear_data()
         self._hand.reset()
-        self._detector.clear_baseline()
-        self._update_baseline_label()
+        self._auto_baseline_pending = not self._detector.has_baseline
+        self._sync_baseline_ui()
         self._latest_raw = None
         self._latest_processed = None
         self._last_sample_time = None
@@ -384,14 +492,17 @@ class MainWindow(QMainWindow):
         self._last_sample_time = timestamp
         self._rate_count += 1
 
-        if ENABLE_HAND_VIEW and not self._detector.has_baseline:
-            # Baseline automatica al primo campione valido; l'utente può
-            # reimpostarla con il pulsante a mano rilassata.
-            self._detector.set_baseline(processed)
-            self._update_baseline_label()
+        if ENABLE_HAND_VIEW and self._auto_baseline_pending:
+            # Baseline automatica al primo campione valido per i canali non ancora
+            # impostati; l'utente può regolarli separatamente o reimpostarli tutti.
+            self._auto_baseline_pending = False
+            for i in range(NUM_SENSORS):
+                if not self._detector.has_channel_baseline(i):
+                    self._detector.set_channel_baseline(i, float(processed[i]))
+            self._sync_baseline_ui()
             self.statusBar().showMessage(
                 "Baseline automatica impostata sul primo campione. "
-                "Rilassa la mano e premi 'Imposta Riposo' per ricalibrare.",
+                "Rilassa la mano e premi 'Imposta Tutte (Riposo)' per ricalibrare.",
                 6000,
             )
 
@@ -455,24 +566,61 @@ class MainWindow(QMainWindow):
                 "Nessun dato disponibile: connetti il guanto prima.", 4000
             )
             return
+        self._auto_baseline_pending = False
         self._detector.set_baseline(self._latest_processed)
-        self._update_baseline_label()
-        self.statusBar().showMessage("Baseline di riposo aggiornata", 3000)
-
-    def _on_clear_baseline(self) -> None:
-        self._detector.clear_baseline()
-        self._update_baseline_label()
+        self._sync_baseline_ui()
         self.statusBar().showMessage(
-            "Baseline rimossa: verrà reimpostata al prossimo campione", 4000
+            "Baseline di riposo aggiornata per tutti i sensori", 3000
         )
 
-    def _update_baseline_label(self) -> None:
-        baseline = self._detector.baseline
-        if baseline is None:
-            self._baseline_label.setText("Baseline: non impostata")
+    def _on_clear_baseline(self) -> None:
+        self._auto_baseline_pending = False
+        self._detector.clear_baseline()
+        self._sync_baseline_ui()
+        self.statusBar().showMessage(
+            "Baseline rimossa per tutti i sensori", 4000
+        )
+
+    def _on_set_channel_baseline(self, channel: int) -> None:
+        if self._latest_processed is None:
+            self.statusBar().showMessage(
+                "Nessun dato disponibile: connetti il guanto prima.", 4000
+            )
             return
-        parts = [f"{name[:3]} {val:.2f}" for name, val in zip(FINGER_NAMES, baseline)]
-        self._baseline_label.setText("Baseline [V]: " + " | ".join(parts))
+        self._auto_baseline_pending = False
+        val = float(self._latest_processed[channel])
+        self._detector.set_channel_baseline(channel, val)
+        self._sync_baseline_ui()
+        self.statusBar().showMessage(
+            f"Baseline {SENSOR_LABELS[channel]} ({FINGER_NAMES[channel]}) "
+            f"impostata a {val:.2f} V",
+            3000,
+        )
+
+    def _on_clear_channel_baseline(self, channel: int) -> None:
+        self._auto_baseline_pending = False
+        self._detector.clear_channel_baseline(channel)
+        self._sync_baseline_ui()
+        self.statusBar().showMessage(
+            f"Baseline {SENSOR_LABELS[channel]} ({FINGER_NAMES[channel]}) rimossa",
+            3000,
+        )
+
+    def _on_baseline_spin_changed(self, channel: int, value: float) -> None:
+        self._auto_baseline_pending = False
+        if value < 0.0:
+            self._detector.clear_channel_baseline(channel)
+        else:
+            self._detector.set_channel_baseline(channel, value)
+        self._plot.set_baselines(self._detector.baseline)
+
+    def _sync_baseline_ui(self) -> None:
+        for i, spin in enumerate(self._baseline_spins):
+            val = self._detector.get_channel_baseline(i)
+            spin.blockSignals(True)
+            spin.setValue(_UNSET_BASELINE if val is None else val)
+            spin.blockSignals(False)
+        self._plot.set_baselines(self._detector.baseline)
 
     def _on_slider_changed(self, value: int) -> None:
         threshold = value / _SLIDER_SCALE
@@ -499,6 +647,10 @@ class MainWindow(QMainWindow):
     def _on_clear_plot(self) -> None:
         self._buffer.clear()
         self._plot.clear_data()
+
+    def _on_moving_avg_changed(self, value: int) -> None:
+        if self._moving_avg is not None:
+            self._moving_avg.window_size = value
 
     # ================================================================== #
     # Chiusura

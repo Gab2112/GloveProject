@@ -82,12 +82,15 @@ _LOGICAL_W = 400.0
 _LOGICAL_H = 600.0
 _PALM_RECT = QRectF(110.0, 230.0, 180.0, 170.0)
 _WRIST_RECT = QRectF(140.0, 390.0, 120.0, 70.0)
-_FINGERS: tuple[FingerGeometry, ...] = (
-    FingerGeometry(125.0, 345.0, -55.0, 105.0, 44.0),  # Pollice
-    FingerGeometry(133.0, 245.0, -8.0, 140.0, 40.0),   # Indice
-    FingerGeometry(178.0, 238.0, -1.0, 160.0, 41.0),   # Medio
-    FingerGeometry(223.0, 242.0, 5.0, 148.0, 39.0),    # Anulare
-    FingerGeometry(266.0, 255.0, 13.0, 115.0, 35.0),   # Mignolo
+_FINGERS_BY_NAME: dict[str, FingerGeometry] = {
+    "Pollice": FingerGeometry(125.0, 345.0, -55.0, 105.0, 44.0),
+    "Indice": FingerGeometry(133.0, 245.0, -8.0, 140.0, 40.0),
+    "Medio": FingerGeometry(178.0, 238.0, -1.0, 160.0, 41.0),
+    "Anulare": FingerGeometry(223.0, 242.0, 5.0, 148.0, 39.0),
+    "Mignolo": FingerGeometry(266.0, 255.0, 13.0, 115.0, 35.0),
+}
+_FINGERS: tuple[FingerGeometry, ...] = tuple(
+    _FINGERS_BY_NAME[name] for name in FINGER_NAMES
 )
 
 _BACKGROUND = QColor("#1e1e1e")
